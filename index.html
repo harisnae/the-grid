@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="The Lattice — an interactive artwork enacting 85 proven mechanisms of unconscious transmission and algorithmic influence. / Das Gitter — ein interaktives Kunstwerk.">
+<title>The Grid · Das Gitter</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%237fd4ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css?v=10">
+</head>
+<body>
+
+<canvas id="lattice"></canvas>
+
+<!-- Header overlay -->
+<header id="ui-header">
+  <div id="brand">
+    <span id="brand-title" data-i18n="brand.title">The Grid</span>
+    <span id="brand-sub"></span>
+  </div>
+  <div id="header-controls">
+    <div id="lang-toggle" role="group" aria-label="Language / Sprache">
+      <button id="lang-en" data-lang="en">EN</button>
+      <button id="lang-de" data-lang="de">DE</button>
+    </div>
+    <button id="btn-confess" data-i18n="confess.button"></button>
+  </div>
+</header>
+
+<!-- Whisper input -->
+<div id="whisper-bar">
+  <input id="whisper-input" type="text" maxlength="80" autocomplete="off"
+         data-i18n-placeholder="whisper.placeholder">
+  <div id="whisper-suggest"></div>
+</div>
+
+<!-- On-canvas whisper captions -->
+<div id="captions"></div>
+
+<!-- Poll card -->
+<div id="poll-card" hidden>
+  <div id="poll-question"></div>
+  <div id="poll-options"></div>
+</div>
+
+<!-- Confession Ledger (bottom sheet on mobile, side panel ≥768px) -->
+<section id="ledger" aria-hidden="true">
+  <div id="ledger-grab"></div>
+  <header id="ledger-head">
+    <h2 data-i18n="ledger.title"></h2>
+    <div id="ledger-stats"></div>
+    <button id="ledger-close" data-i18n="ledger.close"></button>
+  </header>
+  <div id="ledger-tabs">
+    <button class="tab active" data-tab="log" data-i18n="ledger.tab.log"></button>
+    <button class="tab" data-tab="answers" data-i18n="ledger.tab.answers"></button>
+    <button class="tab" data-tab="inventory" data-i18n="ledger.tab.inventory"></button>
+    <button class="tab" data-tab="controls" data-i18n="ledger.tab.controls"></button>
+  </div>
+  <div id="ledger-body">
+    <div id="ledger-log" class="active">
+      <button id="btn-live"></button>
+      <div id="log-list"></div>
+    </div>
+    <div id="ledger-answers"></div>
+    <div id="ledger-inventory"></div>
+    <div id="ledger-controls">
+      <label><input type="checkbox" id="ctl-random"> <span data-i18n="ctl.random"></span></label>
+      <label><input type="checkbox" id="ctl-deeptime"> <span data-i18n="ctl.deeptime"></span></label>
+      <label><input type="range" id="ctl-virulence" min="0" max="100" value="40"> <span data-i18n="ctl.virulence"></span></label>
+      <button id="ctl-scan" data-i18n="ctl.scan"></button>
+      <button id="ctl-send" data-i18n="ctl.send"></button>
+      <p id="ctl-note" data-i18n="ctl.note"></p>
+    </div>
+  </div>
+</section>
+
+<!-- Exit summary -->
+<section id="exit-sheet" hidden>
+  <h2 data-i18n="exit.title"></h2>
+  <p id="exit-intro"></p>
+  <div id="exit-list"></div>
+  <button id="exit-close" data-i18n="exit.close"></button>
+</section>
+
+<!-- Footer hint -->
+<div id="hint" data-i18n="hint"></div>
+
+<script src="i18n.js?v=18"></script>
+<script src="inventory.js?v=10"></script>
+<script src="ledger.js?v=17"></script>
+<script src="simulation.js?v=10"></script>
+<script src="watcher.js?v=10"></script>
+<script src="main.js?v=16"></script>
+</body>
+</html>
