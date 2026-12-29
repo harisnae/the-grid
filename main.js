@@ -18,6 +18,70 @@ const Main = (() => {
   let activePath = null;
   let replayHL = null;   // {ids[], until} — highlighted actors for tap-to-replay
 
+  /* ---------- mobile keyboard handling (visual viewport) ----------
+     The layout viewport (window.innerHeight) and the visual viewport
+     (window.visualViewport) diverge while the on-screen keyboard is open.
+     iOS does not resize innerHeight at all — it scrolls the page, which
+     permanently displaces position:fixed elements until reload.
+     Android resizes the layout viewport, which used to trigger resize()
+     and permanently rescale the simulation's node coordinates.
+     We therefore: (a) detect the keyboard via visualViewport, (b) pin the
+     whisper bar above the keyboard ourselves, (c) reset the page scroll
+     offset, and (d) never let keyboard-open dimensions reach resize(). */
+  let vv = null;            // window.visualViewport (null on old browsers)
+  let kbOpen = false;        // is the on-screen keyboard currently open?
+  let whisperBarEl = null;
+
+  function keyboardHeight() {
+    if (!vv) return 0;
+    return Math.max(0, window.innerHeight - vv.height);
+  }
+
+  function onViewportResize() {
+    const open = keyboardHeight() > 150;
+    if (open && !kbOpen) {
+      kbOpen = true;
+      document.body.classList.add("kb-open");
+      whisperBarEl.classList.add("kb-pin");
+    } else if (!open && kbOpen) {
+      kbOpen = false;
+      document.body.classList.remove("kb-open");
+      whisperBarEl.classList.remove("kb-pin");
+      whisperBarEl.style.bottom = "";          // back to CSS bottom anchor
+      window.scrollTo(0, 0);                   // cure the iOS stuck-scroll
+      resize();                                // re-fit canvas at full size
+    }
+    pinWhisperBar();
+  }
+
+  function onViewportScroll() {
+    // while the keyboard is open, iOS scrolls the page to reveal the input;
+    // fixed elements must not drift — keep the page pinned and re-pin the bar
+    if (kbOpen) { window.scrollTo(0, 0); pinWhisperBar(); }
+  }
+
+  function pinWhisperBar() {
+    if (!vv || !kbOpen) return;
+    // visible bottom edge in layout-viewport coordinates:
+    const visibleBottom = vv.height + vv.offsetTop;
+    const bottom = Math.max(12, window.innerHeight - visibleBottom + 12);
+    whisperBarEl.style.bottom = bottom + "px";
+  }
+
+  function setupViewport() {
+    whisperBarEl = document.getElementById("whisper-bar");
+    vv = window.visualViewport;
+    if (!vv) return;   // very old browsers: fall back to previous behaviour
+    vv.addEventListener("resize", onViewportResize);
+    vv.addEventListener("scroll", onViewportScroll);
+    // belt & braces: if the input loses focus, make sure the page is reset
+    document.getElementById("whisper-input").addEventListener("blur", () => {
+      window.scrollTo(0, 0);
+      // some browsers fire no viewport event on blur — check state shortly after
+      setTimeout(() => { if (kbOpen && keyboardHeight() <= 150) onViewportResize(); }, 350);
+    });
+  }
+
   /* ---------- glow sprites (perf: pre-rendered, no shadowBlur, no ctx.filter) ---------- */
   function makeGlow() {
     const s = 64;
@@ -75,6 +139,7 @@ const Main = (() => {
     ctx = canvas.getContext("2d");
     reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
     makeGlow();
+    setupViewport();
     resize();
     addEventListener("resize", resize);
     Sim.init(canvas.width / dpr, canvas.height / dpr, innerWidth < 600 ? 70 : 90);
@@ -97,6 +162,10 @@ const Main = (() => {
   }
 
   function resize() {
+    // never resize the canvas or rescale the simulation while the mobile
+    // keyboard is open — those dimensions are transient and would permanently
+    // distort node coordinates (the old "cluttered UI" bug)
+    if (kbOpen) return;
     dpr = Math.min(2, devicePixelRatio || 1);
     canvas.width = innerWidth * dpr;
     canvas.height = innerHeight * dpr;
@@ -177,26 +246,11 @@ const Main = (() => {
       });
     });
     input.addEventListener("keydown", e => {
-      if (e.key === "Enter" && input.value.trim()) {
-        // truncate to at most 3 words — the lattice carries thoughts, not essays
-        const words = input.value.trim().split(/\s+/).filter(Boolean);
-        let w = words.slice(0, 3).join(" ");
-        if (words.length > 3) {
-          w = words.slice(0, 3).join(" ");
-          showCaption(innerWidth / 2, innerHeight * 0.15,
-            I18N.getLang() === "de" ? "zu lang — nur 3 Wörter werden getragen" : "too long — only 3 words are carried");
-        }
-        Watcher.addWhisper(w);
-        Watcher.track("whisper");
-        Sim.whisper(w);
-        // immediate echo: the thought visibly enters the lattice from your node
-        const user = Sim.getUserNode();
-        showCaption(user.x, Math.max(50, user.y - 30), "“" + w + "”");
-        input.value = "";
-        sugBox.innerHTML = "";
-        scheduleWhisperReturn(w);
-      }
+      if (e.key === "Enter") { e.preventDefault(); submitWhisper(); }
     });
+    // visible send button — the mobile keyboard's action key is not enough
+    document.getElementById("whisper-send").addEventListener("click", submitWhisper);
+
     // ledger controls
     document.getElementById("ctl-random").addEventListener("change", e => {
       Sim.setRandomMode(e.target.checked);
@@ -211,6 +265,32 @@ const Main = (() => {
     document.getElementById("ctl-random").checked = false;
     document.getElementById("ctl-deeptime").checked = false;
     Watcher.defaultAccepted();
+  }
+
+  /* ---------- whisper submission (shared by Enter key and send button) ---------- */
+  function submitWhisper() {
+    const input = document.getElementById("whisper-input");
+    const sugBox = document.getElementById("whisper-suggest");
+    if (!input.value.trim()) return;
+    // truncate to at most 3 words — the lattice carries thoughts, not essays
+    const words = input.value.trim().split(/\s+/).filter(Boolean);
+    let w = words.slice(0, 3).join(" ");
+    if (words.length > 3) {
+      w = words.slice(0, 3).join(" ");
+      showCaption(innerWidth / 2, innerHeight * 0.15,
+        I18N.getLang() === "de" ? "zu lang — nur 3 Wörter werden getragen" : "too long — only 3 words are carried");
+    }
+    Watcher.addWhisper(w);
+    Watcher.track("whisper");
+    Sim.whisper(w);
+    // immediate echo: the thought visibly enters the lattice from your node
+    const user = Sim.getUserNode();
+    showCaption(user.x, Math.max(50, user.y - 30), "“" + w + "”");
+    input.value = "";
+    sugBox.innerHTML = "";
+    // close the mobile keyboard so the viewport restores immediately
+    input.blur();
+    scheduleWhisperReturn(w);
   }
 
   /* ---------- whisper returns: source amnesia (#1), cryptomnesia (#2), DRM (#9) ---------- */
