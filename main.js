@@ -4,7 +4,7 @@
 const Main = (() => {
   const rnd = (a, b) => a + Math.random() * (b - a);
   let canvas, ctx, dpr = 1;
-  let running = true, lastFrame = 0, fps = 60, perfLevel = 1;
+  let running = true, lastFrame = 0, fps = 60;
   let startTime = Date.now();
   let spotlight = { x: 0, y: 0, tx: 0, ty: 0, on: true };
   let comets = [];
@@ -17,6 +17,10 @@ const Main = (() => {
   let scanRings = [];
   let activePath = null;
   let replayHL = null;   // {ids[], until} — highlighted actors for tap-to-replay
+
+  /* #4 implicit processing: a genuinely sub-perceptual flicker near the user's
+     node. If the user's next emission matches its hue, that is the bias. */
+  let subThreshold = null;   // {hue, x, y, until}
 
   /* ---------- mobile keyboard handling (visual viewport) ----------
      The layout viewport (window.innerHeight) and the visual viewport
@@ -35,6 +39,19 @@ const Main = (() => {
   function keyboardHeight() {
     if (!vv) return 0;
     return Math.max(0, window.innerHeight - vv.height);
+  }
+
+  /* FIX (keyboard "zoom" bug): compute the keyboard height DIRECTLY, at call
+     time, from the live visualViewport — do not trust the kbOpen flag alone.
+     On Android (interactive-widget=resizes-content) the window `resize` event
+     fires BEFORE the visualViewport resize that sets kbOpen, so the old guard
+     let shrunken keyboard dimensions through and Sim.resize() permanently
+     rescaled every node coordinate — the field appeared "zoomed in" until the
+     keyboard closed. This check is stateless and cannot lose that race. */
+  function keyboardHeightNow() {
+    const vvp = window.visualViewport;
+    if (!vvp) return 0;
+    return Math.max(0, window.innerHeight - vvp.height);
   }
 
   function onViewportResize() {
@@ -141,7 +158,15 @@ const Main = (() => {
     makeGlow();
     setupViewport();
     resize();
-    addEventListener("resize", resize);
+    /* FIX: window resize events are debounced by 120ms and re-checked inside
+     resize() — keyboard-open transitions (which fire window resize and
+     visualViewport resize in unpredictable order) settle within that window,
+     so transient keyboard dimensions can never reach Sim.resize(). */
+    let resizeTimer = null;
+    addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resize, 120);
+    });
     Sim.init(canvas.width / dpr, canvas.height / dpr, innerWidth < 600 ? 70 : 90);
     bindInput();
     bindUI();
@@ -164,8 +189,12 @@ const Main = (() => {
   function resize() {
     // never resize the canvas or rescale the simulation while the mobile
     // keyboard is open — those dimensions are transient and would permanently
-    // distort node coordinates (the old "cluttered UI" bug)
+    // distort node coordinates (the old "cluttered UI" / "zoomed in" bug).
+    // Guard 1: the kbOpen flag (set by the visualViewport handler).
     if (kbOpen) return;
+    // Guard 2: the live keyboard height, measured right now — closes the
+    // event-ordering race where window resize fires before kbOpen is set.
+    if (keyboardHeightNow() > 150) return;
     dpr = Math.min(2, devicePixelRatio || 1);
     canvas.width = innerWidth * dpr;
     canvas.height = innerHeight * dpr;
@@ -191,6 +220,15 @@ const Main = (() => {
       Sim.setPointer(e.clientX, e.clientY, true);
       Watcher.track("move", e.clientX, e.clientY);
       if (dragStart && Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) > 12) moved = true;
+      /* #16 joint-action co-representation: while dragging, a linked mind
+         represents your task as its own and moves toward your predicted
+         endpoint. Its prediction accuracy is measured for the ledger. */
+      if (dragStart && moved) {
+        const corep = Sim.coRepresent();
+        if (corep && corep.acc > 0.5 && !Ledger.hasFired(16)) {
+          Ledger.log(16, { n: Math.round(corep.acc * 100) }, null, [corep.id]);
+        }
+      }
       // agenda-setting measurement (#78): did cursor follow spotlight?
       const inSpot = Math.hypot(e.clientX - spotlight.x, e.clientY - spotlight.y) < 140;
       if (inSpot && !pointerInSpotlight) Watcher.spotlightFollow(true);
@@ -211,7 +249,16 @@ const Main = (() => {
         Watcher.track("click", e.clientX, e.clientY);
         const user = Sim.getUserNode();
         user.x = e.clientX; user.y = e.clientY;
-        Sim.emitPulse(0, user.hue || 200, 1.8);
+        /* FIX: `??` not `||` — the user's hue 0 is a real hue, not a fallback */
+        const emitHue = user.hue ?? 200;
+        Sim.emitPulse(0, emitHue, 1.8);
+        /* #4 implicit processing: if the emission matches the sub-threshold
+           flicker's hue, the below-awareness flicker biased the choice. */
+        if (subThreshold) {
+          let d = Math.abs(emitHue - subThreshold.hue) % 360;
+          if (d > 180) d = 360 - d;
+          if (d < 40) Ledger.log(4, {});
+        }
         // motor resonance confession (#30)
         const near = Sim.nodesNear(e.clientX, e.clientY, 130);
         if (near.length > 2) Ledger.log(30, { n: Math.round(rnd(100, 400)) });
@@ -239,14 +286,24 @@ const Main = (() => {
           const words = input.value.trim().split(/\s+/);
           words[words.length - 1] = w;
           input.value = words.join(" ") + " ";
-          Watcher.acceptSuggestion();
+          Watcher.acceptSuggestion(w);   // #74: pass the word so the loop is measurable
           sugBox.innerHTML = "";
         });
         sugBox.appendChild(b);
       });
     });
     input.addEventListener("keydown", e => {
+      // desktop fast-path only — mobile Enter is handled by the form's submit
+      // event (see below), which every virtual keyboard reliably triggers.
       if (e.key === "Enter") { e.preventDefault(); submitWhisper(); }
+    });
+    // FIX (mobile Enter key): Android keyboards often swallow Enter as a
+    // composition event, so keydown never fires and the keyboard just closes
+    // with the text unsent. The form submit event is the one Enter path every
+    // mobile browser guarantees. The send button is type="submit" and shares it.
+    document.getElementById("whisper-form").addEventListener("submit", e => {
+      e.preventDefault();
+      submitWhisper();
     });
     // visible send button — the mobile keyboard's action key is not enough
     document.getElementById("whisper-send").addEventListener("click", submitWhisper);
@@ -257,14 +314,18 @@ const Main = (() => {
       if (e.target.checked) pollWhichMode(true);
     });
     document.getElementById("ctl-deeptime").addEventListener("change", e => Sim.setDeepTime(e.target.checked));
-    document.getElementById("ctl-virulence").addEventListener("input", e => Sim.setVirulence(e.target.checked === null ? 0.4 : e.target.value / 100));
+    /* FIX: removed the dead `checked === null` ternary — a range input's
+       value is always the source of truth here. */
+    document.getElementById("ctl-virulence").addEventListener("input", e => Sim.setVirulence(e.target.value / 100));
     document.getElementById("ctl-scan").addEventListener("click", doScan);
     document.getElementById("ctl-send").addEventListener("click", sendDistant);
-    // defaults (#79): checkboxes default to model prediction
+    /* #79 defaults: the system's prediction of your preference becomes the
+       default. Arousal > 0.5 → the model predicts random mode suits you. */
     const defRandom = Watcher.getAffect().arousal > 0.5;
-    document.getElementById("ctl-random").checked = false;
-    document.getElementById("ctl-deeptime").checked = false;
-    Watcher.defaultAccepted();
+    document.getElementById("ctl-random").checked = defRandom;
+    Sim.setRandomMode(defRandom);
+    if (defRandom) Watcher.defaultAccepted();   // accepted without being touched
+    Watcher.defaultAccepted();                  // language auto-detect: also a default
   }
 
   /* ---------- whisper submission (shared by Enter key and send button) ---------- */
@@ -274,9 +335,8 @@ const Main = (() => {
     if (!input.value.trim()) return;
     // truncate to at most 3 words — the lattice carries thoughts, not essays
     const words = input.value.trim().split(/\s+/).filter(Boolean);
-    let w = words.slice(0, 3).join(" ");
+    const w = words.slice(0, 3).join(" ");
     if (words.length > 3) {
-      w = words.slice(0, 3).join(" ");
       showCaption(innerWidth / 2, innerHeight * 0.15,
         I18N.getLang() === "de" ? "zu lang — nur 3 Wörter werden getragen" : "too long — only 3 words are carried");
     }
@@ -298,9 +358,11 @@ const Main = (() => {
     // reduced from 20–50s: long enough to feel like it returns "from elsewhere",
     // short enough that the user connects it to their whisper
     const delay = rnd(8000, 20000);
+    // NOTE: the whispered word is user input — escape before it reaches innerHTML
+    const safeWord = esc(word);
     Ledger.dialogue({
       head: I18N.getLang() === "de" ? "Sie flüsterten" : "You whispered",
-      lines: [`<strong>“${word}”</strong>`]
+      lines: [`<strong>“${safeWord}”</strong>`]
     });
     setTimeout(() => {
       const nodes = Sim.getNodes();
@@ -310,27 +372,29 @@ const Main = (() => {
       const returned = Math.random() < 0.4
         ? semanticNeighbor(word) // DRM lure
         : words[Math.floor(rnd(0, words.length))]; // fragment
+      const safeReturned = esc(returned);
       showCaption(holder.x, holder.y, "“" + returned + "”");
       Ledger.log(1, {}, null, [holder.id]);
       if (returned !== word) Ledger.log(2, { w: returned, n: holder.id });
       // DRM poll
       if (Math.random() < 0.5) {
         Ledger.poll("poll.didYouWhisper", [
-          { label: "“" + returned + "” — yes", value: "yes" },
-          { label: "no", value: "no" }
+          { label: "“" + returned + "” — " + I18N.t("poll.yes"), value: "yes" },
+          { label: I18N.t("poll.no"), value: "no" }
         ], (v, label) => {
           const wasLure = returned !== word && !word.includes(returned);
+          const safeLabel = esc(label);
           Ledger.dialogue({
             head: I18N.t("poll.didYouWhisper"),
             lines: [
-              `${I18N.getLang() === "de" ? "Sie flüsterten" : "You whispered"}: <strong>“${word}”</strong>`,
-              `${I18N.getLang() === "de" ? "Zurückkam" : "What returned"}: <strong>“${returned}”</strong>`,
-              `${I18N.t("dlg.youAnswered")}: <strong>${label}</strong>`
+              `${I18N.getLang() === "de" ? "Sie flüsterten" : "You whispered"}: <strong>“${safeWord}”</strong>`,
+              `${I18N.getLang() === "de" ? "Zurückkam" : "What returned"}: <strong>“${safeReturned}”</strong>`,
+              `${I18N.t("dlg.youAnswered")}: <strong>${safeLabel}</strong>`
             ],
             truth: wasLure
               ? (I18N.getLang() === "de"
-                ? `Sie haben „${returned}“ nie geflüstert. Es ist der semantische Nachbar Ihrer Wörter — das Zentrum des Clusters fühlt sich wie Erinnerung an. Das ist der DRM-Effekt. (#9)`
-                : `You never whispered “${returned}”. It is the semantic neighbor of your words — the center of the cluster feels like a memory. That is the DRM effect. (#9)`)
+                ? `Sie haben „${safeReturned}“ nie geflüstert. Es ist der semantische Nachbar Ihrer Wörter — das Zentrum des Clusters fühlt sich wie Erinnerung an. Das ist der DRM-Effekt. (#9)`
+                : `You never whispered “${safeReturned}”. It is the semantic neighbor of your words — the center of the cluster feels like a memory. That is the DRM effect. (#9)`)
               : (I18N.getLang() === "de"
                 ? "Das war tatsächlich Ihr Wort — ein Fragment kehrte mit entfernter Herkunftsmarke zurück. (#1)"
                 : "That was genuinely your word — a fragment returned with its origin stripped. (#1)")
@@ -341,8 +405,8 @@ const Main = (() => {
         Ledger.dialogue({
           head: I18N.getLang() === "de" ? "Ein Fragment kehrte zurück" : "A fragment returned",
           lines: [
-            `${I18N.getLang() === "de" ? "Sie flüsterten" : "You whispered"}: <strong>“${word}”</strong>`,
-            `${I18N.getLang() === "de" ? "Zurückkam" : "What returned"}: <strong>“${returned}”</strong> (Knoten ${holder.id})`
+            `${I18N.getLang() === "de" ? "Sie flüsterten" : "You whispered"}: <strong>“${safeWord}”</strong>`,
+            `${I18N.getLang() === "de" ? "Zurückkam" : "What returned"}: <strong>“${safeReturned}”</strong> (Knoten ${holder.id})`
           ],
           truth: returned !== word
             ? (I18N.getLang() === "de" ? "Ein Fragment Ihres Gedankens, von einem anderen Verstand ausgesandt, ohne Herkunftsmarke. (#1, #2)" : "A fragment of your thought, emitted by another mind, with its origin stripped. (#1, #2)")
@@ -351,24 +415,67 @@ const Main = (() => {
       }
     }, delay);
   }
-  const SEMANTIC = { ocean: ["wave", "shore", "water"], wave: ["ocean", "surf", "tide"],
-    night: ["dark", "star", "moon"], fire: ["warm", "burn", "light"], love: ["heart", "warm", "hold"] };
+  /* FIX (DRM lure): the old fallback reversed the string ("digital" →
+     "latigid"), which is not a semantic neighbor and reads as a bug rather
+     than as the DRM effect. The lure is now found in the grid's own language:
+     first the expanded semantic map, then a lexicon word with a nearby hue
+     (Sim.semanticLure), and if no neighbor exists yet, the word itself —
+     which makes the event the legitimate #1 source-amnesia path, not a fake #9. */
+  const SEMANTIC = {
+    ocean: ["wave", "shore", "water", "tide"], wave: ["ocean", "surf", "tide"],
+    night: ["dark", "star", "moon", "sky"], dark: ["night", "shadow", "deep"],
+    fire: ["warm", "burn", "light", "heat"], warm: ["fire", "heat", "glow"],
+    love: ["heart", "warm", "hold", "care"], heart: ["love", "warm", "beat"],
+    digital: ["screen", "signal", "code", "network"], code: ["signal", "digital", "pattern"],
+    light: ["glow", "bright", "fire", "sun"], glow: ["light", "warm", "shine"],
+    time: ["moment", "hour", "late", "wait"], mind: ["thought", "idea", "brain", "dream"],
+    thought: ["mind", "idea", "dream", "word"], word: ["thought", "voice", "name"],
+    music: ["sound", "rhythm", "song", "tone"], sound: ["music", "noise", "tone"],
+    home: ["house", "safe", "warm", "room"], water: ["ocean", "rain", "river", "flow"],
+    space: ["void", "star", "room", "wide"], creative: ["make", "art", "new", "play"],
+    dream: ["sleep", "mind", "night", "vision"], silence: ["quiet", "still", "pause", "hush"]
+  };
   function semanticNeighbor(w) {
     const key = Object.keys(SEMANTIC).find(k => w.toLowerCase().includes(k));
-    if (key) return SEMANTIC[key][Math.floor(rnd(0, 3))];
-    return w.split("").reverse().join(""); // crude alteration
+    if (key) return SEMANTIC[key][Math.floor(rnd(0, SEMANTIC[key].length))];
+    const lure = Sim.semanticLure(w);
+    if (lure) return lure;
+    return w; // no neighbor exists yet — the word returns whole (#1, not a fake #9)
   }
 
+  /* FIX (caption overlap): captions now measure their REAL height and are
+     placed by collision resolution against every currently-live caption —
+     no fixed 28px guess, no stacking on top of each other. Confined entirely
+     to this function: content, timing, animation and lifetime are unchanged. */
   function showCaption(x, y, text) {
-    // stack: offset each new caption below any currently visible ones, so they never overlap
-    const active = document.querySelectorAll("#captions .caption").length;
+    const host = document.getElementById("captions");
     const el = document.createElement("div");
     el.className = "caption";
-    el.textContent = text;
+    el.textContent = text;   // textContent: user words can never inject HTML here
     el.style.left = (x / innerWidth * 100) + "%";
-    el.style.top = `calc(${(y / innerHeight * 100)}% + ${active * 28}px)`;
-    document.getElementById("captions").appendChild(el);
-    setTimeout(() => el.remove(), 6000);
+    el.style.top = (y / innerHeight * 100) + "%";
+    el.style.visibility = "hidden";   // measure first, show after placement
+    host.appendChild(el);
+    const GAP = 8;
+    const rect = el.getBoundingClientRect();
+    const others = [...host.querySelectorAll(".caption")].filter(c => c !== el);
+    // push down past anything the new caption would intersect (max 12 passes)
+    let top = rect.top, placed = false, guard = 0;
+    while (!placed && guard++ < 12) {
+      placed = true;
+      for (const c of others) {
+        const r = c.getBoundingClientRect();
+        const overlaps = top < r.bottom + GAP && top + rect.height > r.top - GAP &&
+                         rect.left < r.right + GAP && rect.right > r.left - GAP;
+        if (overlaps) { top = r.bottom + GAP; placed = false; }
+      }
+    }
+    // clamp on screen (if pushed past the bottom, settle at the bottom edge)
+    const maxTop = innerHeight - rect.height - 8;
+    if (top > maxTop) top = Math.max(8, maxTop);
+    el.style.top = top + "px";
+    el.style.visibility = "";
+    setTimeout(() => { el.remove(); }, 6000);
   }
 
   /* ---------- polls ---------- */
@@ -379,9 +486,9 @@ const Main = (() => {
     ], (v, label) => {
       Ledger.dialogue({
         head: I18N.t("poll.whichMode"),
-        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${label}</strong>`],
+        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${esc(label)}</strong>`],
         truth: isRandom
-          ? (I18N.getLang() === "de" ? "Das Feld war im reinen Rauschmodus. Sie sahen Struktur im Zufall. (#49)" : "The field was in pure-noise mode. You saw structure in randomness. (#49)")
+          ? (I18N.getLang() === "de" ? "Das Feld war im reinen Rauschmodus: keine Ansteckung, nur Selektion — Verstände verdrahten sich zu ähnlichen Nachbarn um. Beide Modi sehen gleich aus. Das ist der Punkt von Shalizi & Thomas. (#25, #49)" : "The field was in pure-noise mode: no contagion, only selection — minds rewired toward similar neighbors. Both modes look identical. That is Shalizi & Thomas's point. (#25, #49)")
           : (I18N.getLang() === "de" ? "Das Feld war strukturiert — Sie hatten recht. (#49)" : "The field was structured — you were right. (#49)")
       });
       if (isRandom && v === "structured") Ledger.log(49, { w: v === "structured" ? "structured" : "strukturiert" });
@@ -398,7 +505,7 @@ const Main = (() => {
       const actual = Math.round(100 * similar / nodes.length);
       Ledger.dialogue({
         head: I18N.t("poll.howMany"),
-        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${label}</strong>`],
+        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${esc(label)}</strong>`],
         truth: (I18N.getLang() === "de"
           ? `Tatsächlich: <strong>${actual}%</strong>. Die Lücke zwischen Schätzung und Realität ist der falsche Konsens. (#7)`
           : `Actual: <strong>${actual}%</strong>. The gap between your estimate and reality is the false consensus effect. (#7)`)
@@ -409,7 +516,8 @@ const Main = (() => {
   function pollChoiceBlindness() {
     const user = Sim.getUserNode();
     const original = user.hue;
-    user.hue = (user.hue + 150) % 360; // silent swap
+    const swapped = (user.hue + 150) % 360; // silent swap
+    user.hue = swapped;
     setTimeout(() => {
       Ledger.poll("poll.whyColor", [
         { label: I18N.getLang() === "de" ? "es fühlt sich richtig an" : "it feels right", value: "feel" },
@@ -418,13 +526,15 @@ const Main = (() => {
       ], (v, label) => {
         Ledger.dialogue({
           head: I18N.t("poll.whyColor"),
-          lines: [`${I18N.t("dlg.youAnswered")}: <strong>${label}</strong>`],
+          lines: [`${I18N.t("dlg.youAnswered")}: <strong>${esc(label)}</strong>`],
           truth: (I18N.getLang() === "de"
             ? "Diese Farbe wurde <strong>für Sie geändert</strong> — Sie haben sie nie gewählt. Sie haben eine Begründung für eine Entscheidung konstruiert, die nicht Ihre war. (#10)"
             : "This color was <strong>changed for you</strong> — you never chose it. You constructed a justification for a decision that was not yours. (#10)")
         });
         Ledger.log(10, { w: v === "feel" ? (I18N.getLang() === "de" ? "es fühlt sich richtig an" : "it feels right") : v });
-        user.hue = original;
+        /* FIX: restore the original hue only if no legitimate conversion
+           changed it in the interim — never overwrite a real event. */
+        if (user.hue === swapped) user.hue = original;
       });
     }, 3000);
   }
@@ -434,7 +544,7 @@ const Main = (() => {
     ], (v, label) => {
       Ledger.dialogue({
         head: I18N.t("poll.confidence"),
-        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${label}/5</strong>`],
+        lines: [`${I18N.t("dlg.youAnswered")}: <strong>${esc(label)}/5</strong>`],
         truth: (I18N.getLang() === "de"
           ? "Der Puls, den Sie sahen, wurde Ihnen gezeigt — möglicherweise einer, den Sie nie ausgesandt haben. Ihre Konfidenz ist die Messung. (#8)"
           : "The pulse you were shown may have been one you never emitted. Your confidence rating is the measurement. (#8)")
@@ -506,12 +616,15 @@ const Main = (() => {
 
   /* ---------- scheduled events ---------- */
   function scheduleEvents() {
-    // effervescence ritual (#26)
-    setInterval(() => { if (Math.random() < 0.5) Sim.effervescence(); }, 90000);
-    // comets (#46) — timed to receptive windows (#72)
+    // effervescence ritual (#26) — event rate retuned by the bandit (#64/#73)
     setInterval(() => {
-      if (Math.random() < 0.4) {
+      if (Math.random() < 0.5 * Sim.getTuning().eventRate) { Sim.effervescence(); Watcher.rareEvent(); }
+    }, 90000);
+    // comets (#46) — timed to learned receptive windows (#72), rate retuned (#64)
+    setInterval(() => {
+      if (Math.random() < 0.4 * Watcher.receptivity() * Sim.getTuning().eventRate) {
         comets.push(Sim.comet());
+        Watcher.rareEvent();   // #75: the schedule's effect is measured
         Ledger.log(72, {});
       }
     }, 70000);
@@ -543,17 +656,22 @@ const Main = (() => {
     setTimeout(() => Ledger.log(55, {}), 240000);
     // gossip (#56)
     setTimeout(() => Ledger.log(56, {}), 45000);
+    // federated learning inversion (#65): the privacy confession, at a natural moment
+    setTimeout(() => Ledger.log(65, {}), 60000);
   }
 
   /* ---------- render ---------- */
   function render(dt) {
     const w = innerWidth, h = innerHeight;
     const field = Sim.getField();
-    // field background (breathes with aggregate emotion, tracks affect #69)
+    // field background (breathes with aggregate emotion, tracks affect #69).
+    // Feed-bias treatment (#58) and bandit warmth (#64) shift the field hue.
     const breath = 0.5 + 0.5 * Math.sin(field.breath * (reducedMotion ? 0.2 : 1));
     const warmth = Watcher.getAffect().valence;
+    const fb = Sim.getFeedBias();
+    const biasShift = fb === "warmth" ? 25 : fb === "cold" ? -25 : 0;
     const bg = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.max(w, h) * 0.7);
-    bg.addColorStop(0, `hsla(${220 + warmth * 30}, 40%, ${4 + field.bright * 6 + breath * 2}%, 1)`);
+    bg.addColorStop(0, `hsla(${220 + warmth * 30 + biasShift + Sim.getTuning().hueShift}, 40%, ${4 + field.bright * 6 + breath * 2}%, 1)`);
     bg.addColorStop(1, "#04050a");
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
@@ -630,6 +748,19 @@ const Main = (() => {
         ctx.beginPath(); ctx.arc(n.x, n.y, r * 0.55, 0, 7); ctx.fill();
       }
     });
+
+    /* #4 implicit processing: a sub-perceptual flicker near the user's node.
+       Alpha 0.04 — below conscious detection, above zero effect. */
+    if (!subThreshold && Math.random() < 0.008) {
+      const user = Sim.getUserNode();
+      subThreshold = { hue: Math.floor(rnd(0, 360)),
+        x: user.x + rnd(-70, 70), y: user.y + rnd(-70, 70),
+        until: performance.now() + 4000 };
+    }
+    if (subThreshold) {
+      if (performance.now() > subThreshold.until) subThreshold = null;
+      else drawGlow(subThreshold.x, subThreshold.y, 22, subThreshold.hue, 0.04);
+    }
 
     // scan rings (#47): expanding circles at each searched window
     scanRings = scanRings.filter(r => r.alpha > 0.02);
@@ -754,10 +885,9 @@ const Main = (() => {
     if (!running) return;
     const dt = Math.min(0.05, (ts - lastFrame) / 1000 || 0.016);
     lastFrame = ts;
-    // fps monitor → degrade gracefully
+    // fps monitor → degrade gracefully (shed motes under sustained load)
     fps = fps * 0.95 + (1 / Math.max(dt, 0.001)) * 0.05;
-    if (fps < 45 && perfLevel > 0.5) {
-      perfLevel -= 0.02;
+    if (fps < 45) {
       Sim.getMotes().splice(0, Math.floor(Sim.getMotes().length * 0.2));
     }
     Sim.tick(dt * (reducedMotion ? 0.4 : 1));
@@ -765,10 +895,12 @@ const Main = (() => {
     requestAnimationFrame(loop);
   }
 
-  return { init, startTime: 0, dimScreen, replay, get _start() { return startTime; } };
+  /* FIX: startTime is exposed as a live getter on the module — the old
+     `startTime: 0` literal was a stale copy that only worked because the
+     DOMContentLoaded handler overwrote the property from outside. */
+  return { init, dimScreen, replay, get startTime() { return startTime; } };
 })();
 
 document.addEventListener("DOMContentLoaded", () => {
-  Main.startTime = Date.now();
   Main.init();
 });

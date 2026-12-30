@@ -1,10 +1,14 @@
 /* ============ i18n.js — dictionary-based, EN/DE, no dependencies ============ */
 "use strict";
 
-/* Global helper (defined here because i18n.js loads first).
-   Modules that define their own local `rnd` simply shadow this; modules that
-   don't will find it. This makes the codebase robust against mixed versions. */
+/* Global helpers (defined here because i18n.js loads first).
+   Modules that define their own local versions simply shadow these.
+   esc(): HTML-escape user-derived strings before they reach innerHTML. */
 function rnd(a, b) { return a + Math.random() * (b - a); }
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
 
 const I18N = (() => {
   const STRINGS = {
@@ -13,6 +17,7 @@ const I18N = (() => {
       "brand.sub": "you were always already in the network",
       "confess.button": "What just happened?",
       "whisper.placeholder": "whisper a short thought…",
+      "whisper.send": "send whisper",
       "hint": "move · touch-and-hold to dwell · tap to pulse · whisper",
       "ledger.title": "Ledger",
       "ledger.close": "close",
@@ -42,16 +47,27 @@ const I18N = (() => {
       "poll.whichMode": "Which are you watching right now?",
       "poll.howMany": "How many minds are thinking what you're thinking?",
       "poll.didYouWhisper": "Did you whisper this word?",
+      "poll.yes": "yes",
+      "poll.no": "no",
       "poll.thanks": "Noted. It's in the ledger.",
       "cap.returned": "a fragment returns…",
       "suggest.accepted": "accepted",
-      "time.min": "min"
+      "time.min": "min",
+      "streak.unit": "min resonance",
+      /* tone A/B variants (#77) — chosen by the Watcher, revealed in the ledger */
+      "ledger.empty.analytical": "No events recorded. Interaction increases sample size.",
+      "ledger.empty.narrative": "Nothing yet. Watch. Interact. Return.",
+      "exit.intro.analytical": "Summary of mechanisms that acted on you this session, with effect measurements. Data retained locally.",
+      "exit.intro.narrative": "This is what acted on you, and what it did. The artwork kept receipts.",
+      "poll.thanks.analytical": "Response recorded. Appended to the ledger.",
+      "poll.thanks.narrative": "Noted. It's in the ledger."
     },
     de: {
       "brand.title": "Das Gitter",
       "brand.sub": "Sie waren schon immer Teil des Netzwerks",
       "confess.button": "Was ist passiert?",
       "whisper.placeholder": "flüstere einen kurzen Gedanken…",
+      "whisper.send": "Flüster senden",
       "hint": "bewegen · gedrückt halten zum Verweilen · tippen für einen Puls · flüstern",
       "ledger.title": "Protokoll",
       "ledger.close": "schließen",
@@ -81,14 +97,24 @@ const I18N = (() => {
       "poll.whichMode": "Was sehen Sie gerade an?",
       "poll.howMany": "Wie viele Verstände denken gerade das, was Sie denken?",
       "poll.didYouWhisper": "Haben Sie dieses Wort geflüstert?",
+      "poll.yes": "ja",
+      "poll.no": "nein",
       "poll.thanks": "Notiert. Es steht im Protokoll.",
       "cap.returned": "ein Fragment kehrt zurück…",
       "suggest.accepted": "übernommen",
-      "time.min": "Min"
+      "time.min": "Min",
+      "streak.unit": "Min Resonanz",
+      "ledger.empty.analytical": "Keine Ereignisse aufgezeichnet. Interaktion erhöht die Stichprobengröße.",
+      "ledger.empty.narrative": "Noch nichts. Schauen Sie zu. Interagieren Sie. Kehren Sie zurück.",
+      "exit.intro.analytical": "Zusammenfassung der Mechanismen, die in dieser Sitzung auf Sie gewirkt haben, mit Effektmessungen. Daten bleiben lokal.",
+      "exit.intro.narrative": "Das hat auf Sie gewirkt — und was es tat. Das Kunstwerk hat Quittungen geführt.",
+      "poll.thanks.analytical": "Antwort erfasst. Dem Protokoll beigefügt.",
+      "poll.thanks.narrative": "Notiert. Es steht im Protokoll."
     }
   };
 
   let lang = "en";
+  let tone = null;   // #77: "analytical" | "narrative" | null (null = default copy)
   const listeners = [];
 
   function detect() {
@@ -106,7 +132,10 @@ const I18N = (() => {
   }
 
   function t(key, params) {
-    let s = (STRINGS[lang] && STRINGS[lang][key]) || STRINGS.en[key] || key;
+    const L = STRINGS[lang] || STRINGS.en;
+    // tone variant first (#77), then plain key, then EN fallback
+    let s = (tone && (L[key + "." + tone] || STRINGS.en[key + "." + tone])) ||
+            L[key] || STRINGS.en[key] || key;
     if (params) for (const [k, v] of Object.entries(params)) s = s.split("{" + k + "}").join(v);
     return s;
   }
@@ -119,6 +148,7 @@ const I18N = (() => {
     document.documentElement.lang = lang;
     document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
     document.querySelectorAll("[data-i18n-placeholder]").forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
+    document.querySelectorAll("[data-i18n-aria]").forEach(el => { el.setAttribute("aria-label", t(el.dataset.i18nAria)); });
     document.getElementById("lang-en").classList.toggle("active", lang === "en");
     document.getElementById("lang-de").classList.toggle("active", lang === "de");
     listeners.forEach(fn => fn(lang));
@@ -129,6 +159,11 @@ const I18N = (() => {
     lang = l;
     try { localStorage.setItem("lattice.lang", l); } catch (e) {}
     applyDOM();
+  }
+
+  function setTone(tn) {
+    tone = (tn === "analytical" || tn === "narrative") ? tn : null;
+    applyDOM();   // re-render static copy with the chosen framing
   }
 
   function init() {
@@ -146,5 +181,5 @@ const I18N = (() => {
     return m > 0 ? `${m} ${t("time.min")} ${String(s).padStart(2, "0")}` : `${s}s`;
   }
 
-  return { init, t, plural, setLang, getLang, onChange, fmtNum, fmtTime, detect };
+  return { init, t, plural, setLang, setTone, getLang, onChange, fmtNum, fmtTime, detect };
 })();

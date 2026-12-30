@@ -48,16 +48,20 @@ const Ledger = (() => {
     renderLog();
     renderDialogues();
     updateStats();
-    document.getElementById("ledger").classList.add("open");
-    document.getElementById("ledger").setAttribute("aria-hidden", "false");
+    const lg = document.getElementById("ledger");
+    lg.classList.add("open");
+    lg.setAttribute("aria-hidden", "false");
+    lg.inert = false;   // focusable only while actually visible
   }
   function close() {
     // move focus out before hiding, so aria-hidden never masks a focused element
+    const lg = document.getElementById("ledger");
     const focused = document.activeElement;
-    if (focused && document.getElementById("ledger").contains(focused)) focused.blur();
+    if (focused && lg.contains(focused)) focused.blur();
     open = false;
-    document.getElementById("ledger").classList.remove("open");
-    document.getElementById("ledger").setAttribute("aria-hidden", "true");
+    lg.classList.remove("open");
+    lg.setAttribute("aria-hidden", "true");
+    lg.inert = true;    // closed sheet: not focusable, not tabbable
   }
   function isOpen() { return open; }
 
@@ -92,7 +96,8 @@ const Ledger = (() => {
   function msgFor(id, params) {
     const m = INV_BY_ID[id];
     let s = m.msg[I18N.getLang()] || m.msg.en;
-    if (params) for (const [k, v] of Object.entries(params)) s = s.split("{" + k + "}").join(v);
+    // params may carry user-whispered words — escape before they reach innerHTML
+    if (params) for (const [k, v] of Object.entries(params)) s = s.split("{" + k + "}").join(esc(v));
     return s;
   }
 
@@ -184,6 +189,8 @@ const Ledger = (() => {
       const div = document.createElement("div");
       div.className = "dlg-card";
       let html = `<div class="dlg-head">${d.head} <span class="log-time">${mm}:${ss}</span></div>`;
+      // NOTE: lines may embed user-whispered words; callers must pass them
+      // through esc() (see main.js) — never raw input.
       d.lines.forEach(l => { html += `<div class="dlg-line">${l}</div>`; });
       if (d.truth) html += `<div class="dlg-truth">${d.truth}</div>`;
       div.innerHTML = html;

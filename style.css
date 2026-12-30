@@ -38,6 +38,15 @@ body {
 #brand-sub { display: block; font-size: 11px; color: var(--ink-dim); margin-top: 2px; max-width: 40vw; }
 #header-controls { display: flex; gap: 8px; align-items: center; pointer-events: auto; flex-wrap: wrap; justify-content: flex-end; }
 
+/* resonance streak (#76) — appears only after 10 minutes of session */
+#streak {
+  font-size: 11px; color: var(--accent);
+  border: 1px solid rgba(127,212,255,0.35);
+  border-radius: 999px; padding: 3px 10px;
+  flex: none; white-space: nowrap;
+  text-shadow: 0 1px 4px #000;
+}
+
 #lang-toggle { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex: none; position: relative; z-index: 2; }
 #lang-toggle button {
   background: transparent; color: var(--ink-dim); border: 0;
@@ -62,7 +71,10 @@ body {
    keyboard via an inline `bottom` style — keep it transition-free so it tracks exactly */
 #whisper-bar.kb-pin { transition: none; }
 
-#whisper-row { display: flex; gap: 8px; align-items: stretch; }
+#whisper-row { display: block; }
+/* the form carries the flex row (input + send) — see index.html for why
+   the input lives inside a form (mobile Enter-key reliability) */
+#whisper-form { display: flex; gap: 8px; align-items: stretch; width: 100%; }
 #whisper-input {
   flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--line);
   border-radius: 12px; padding: 11px 14px; color: var(--ink); font-size: 16px; /* ≥16px: prevents iOS zoom-on-focus */
@@ -90,6 +102,7 @@ body {
 /* while the keyboard is open, declutter the viewport */
 body.kb-open #hint { opacity: 0 !important; }
 body.kb-open #poll-card { display: none; }
+body.kb-open #streak { display: none; }
 
 /* ---------- Captions ---------- */
 #captions { position: fixed; inset: 0; pointer-events: none; z-index: 15; }
@@ -244,4 +257,9 @@ body.kb-open #poll-card { display: none; }
 @media (prefers-reduced-motion: reduce) {
   #ledger { transition: none; }
   .caption { animation-duration: 10s; }
+}
+
+/* higher-contrast captions for users who ask for it */
+@media (prefers-contrast: more) {
+  .caption, #hint, .log-entry .log-detail, .dlg-truth { color: #cfd6e4; }
 }

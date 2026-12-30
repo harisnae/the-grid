@@ -13,6 +13,22 @@ const Sim = (() => {
   let userFragments = [];       // transactive memory: fragments of user's thought
   let pointer = { x: -999, y: -999, active: false, vx: 0, vy: 0 };
 
+  /* Watcher-driven tuning (#64/#73): the bandit's chosen arm retunes the field.
+     These defaults equal the pre-bandit behaviour, so nothing changes until
+     the bandit converges. */
+  let tuning = { pulseRate: 1, hueShift: 0, eventRate: 1 };
+  /* Feed-bias treatment (#58/#85): the A/B experiment now has an actual
+     treatment applied to the field, not just a measurement window. */
+  let feedBias = null;
+
+  /* #36 communication accommodation: per-node vocabularies of whispered words */
+  let holderVocab = new Map();
+  let whisperCount = 0;
+  /* #28 cultural attraction: which cluster pairs have exchanged motes */
+  let clusterExchange = new Set();
+  /* #16 joint-action co-representation: throttle for the partner-prediction step */
+  let lastCoRep = 0;
+
   const rnd = (a, b) => a + Math.random() * (b - a);
   const hueDist = (a, b) => { let d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; };
 
@@ -20,6 +36,8 @@ const Sim = (() => {
   function init(w, h, n) {
     W = w; H = h;
     nodes = []; edges = []; motes = []; dormant = [];
+    holderVocab = new Map(); whisperCount = 0;
+    clusterExchange = new Set();
     n = n || N_DEFAULT;
     for (let i = 0; i < n; i++) {
       nodes.push({
@@ -62,7 +80,11 @@ const Sim = (() => {
   function emitPulse(fromId, hue, strength, word) {
     const nd = nodes[fromId];
     if (!nd || nd.extinguished) return;
-    const targets = [...nd.neighbors].sort(() => Math.random() - 0.5).slice(0, Math.max(1, Math.round(nd.neighbors.length * virulence)));
+    /* #24 epidemic threshold: at virulence 0 a pulse reaches NO neighbor and
+       dies at its origin — the threshold is now genuinely findable. */
+    const count = Math.round(nd.neighbors.length * virulence);
+    if (count <= 0) return;
+    const targets = [...nd.neighbors].sort(() => Math.random() - 0.5).slice(0, count);
     targets.forEach(j => {
       motes.push({ a: fromId, b: j, t: 0, speed: rnd(0.25, 0.5), hue, origin: fromId,
                    hops: 1, strength: strength || 1, word: word || null, birth: t });
@@ -76,17 +98,30 @@ const Sim = (() => {
     // neural coupling: replay with lag (#32)
     nd.phase = (nd.phase + 0.3) % (Math.PI * 2);
     if (m.hops === 1 && m.origin === 0) Ledger.log(32, { n: Math.round(rnd(80, 300)) });
-    // complex contagion (#19): single exposure fades
-    nd.pending[m.hue] = (nd.pending[m.hue] || 0) + 1;
-    if (nd.pending[m.hue] >= 2 || m.strength > 1.5) {
+    // track inter-cluster contact for #28 (cultural attraction without exchange)
+    if (nodes[m.a] && nodes[m.a].cluster !== nd.cluster) {
+      const key = Math.min(nodes[m.a].cluster, nd.cluster) + "-" + Math.max(nodes[m.a].cluster, nd.cluster);
+      clusterExchange.add(key);
+    }
+    // complex contagion (#19): single exposure fades.
+    // pending counts now decay on SIMULATION time (t), not wall-clock time,
+    // so deep-time mode no longer desyncs the contagion window.
+    const prev = nd.pending[m.hue];
+    const p = (prev && t <= prev.until) ? prev : { n: 0, until: t + 6 };
+    p.n++;
+    nd.pending[m.hue] = p;
+    /* #25 homophily–contagion equivalence: in random (selection) mode, motes
+       still travel — information flows — but minds do not convert by contagion.
+       Convergence in that mode happens only through rewiring (see tick). */
+    if (!randomMode && (p.n >= 2 || m.strength > 1.5)) {
       convert(nd, m.hue, m);
       delete nd.pending[m.hue];
     } else {
-      setTimeout(() => { if (nd.pending[m.hue]) nd.pending[m.hue]--; }, 6000);
       if (Math.random() < 0.25) Ledger.log(19, {});
     }
-    // three degrees of influence (#20): relay with decay, stop at 3 hops
-    if (m.hops < 3 && Math.random() < 0.5 * m.strength) {
+    // three degrees of influence (#20): relay with decay, stop at 3 hops.
+    // Relay probability now also scales with virulence (part of #24).
+    if (m.hops < 3 && Math.random() < 0.5 * m.strength * (0.4 + virulence)) {
       const fwd = nd.neighbors[Math.floor(rnd(0, nd.neighbors.length))];
       if (fwd !== undefined && fwd !== m.origin) {
         motes.push({ a: m.b, b: fwd, t: 0, speed: rnd(0.25, 0.5), hue: m.hue,
@@ -112,9 +147,12 @@ const Sim = (() => {
     nd.bright = Math.min(1, nd.bright + 0.15);
     stats.conversions++;
     if (nd.rewrites === 5) Ledger.log(33, { m: nd.rewrites }, null, [nd.id]);
-    // cultural evolution (#27): mutation on reproduction
+    // cultural evolution (#27): mutation on reproduction —
+    // under feed bias (#58) the mutation drifts warm/cold: the A/B treatment.
     if (Math.random() < 0.06) {
-      const mutated = (hue + rnd(-30, 30) + 360) % 360;
+      let mutated = (hue + rnd(-30, 30) + 360) % 360;
+      if (feedBias === "warmth") mutated = (mutated + 20) % 360;
+      else if (feedBias === "cold") mutated = (mutated + 340) % 360;
       nd.hue = mutated;
       Ledger.log(27, { a: Math.round(hue), b: Math.round(mutated) });
     }
@@ -130,16 +168,30 @@ const Sim = (() => {
     if (old !== nd.hue && nd.user) Watcher.onUserConverted(hue);
   }
 
-  /* ---------- whisper: word → hue, fragments distributed (#29, #34, #35) ---------- */
+  /* ---------- whisper: word → hue, fragments distributed (#29, #34, #35, #36) ---------- */
   function whisper(word) {
+    whisperCount++;
     if (!lexicon[word]) lexicon[word] = Math.floor(rnd(0, 360));
     lexiconDrift[word] = (lexiconDrift[word] || lexicon[word]) + rnd(-2, 2); // lexical drift (#35)
     const hue = lexiconDrift[word];
     emitPulse(0, hue, 1.6, word);
     // transactive memory (#29): distribute fragments
     const holders = nodes.filter(n => !n.user && !n.extinguished).sort(() => Math.random() - 0.5).slice(0, 6);
-    holders.forEach((h, i) => h.memory.push({ word: word.split(" ")[i % word.split(" ").length] || word.slice(i, i + 3), hue }));
-    userFragments.push({ word, hue, holders: holders.map(h => h.id) });
+    // communication accommodation (#36): vocabulary overlap between holders,
+    // measured before and after this whisper's fragments are distributed
+    const ids = holders.map(h => h.id);
+    const overlapBefore = whisperCount > 1 ? pairwiseOverlap(ids) : 0;
+    holders.forEach((h, i) => {
+      const frag = word.split(" ")[i % word.split(" ").length] || word.slice(i, i + 3);
+      h.memory.push({ word: frag, hue });
+      const s = holderVocab.get(h.id) || new Set();
+      s.add(frag); holderVocab.set(h.id, s);
+    });
+    const overlapAfter = whisperCount > 1 ? pairwiseOverlap(ids) : 0;
+    if (whisperCount >= 3 && overlapAfter > overlapBefore + 0.02) {
+      Ledger.log(36, { a: Math.round(overlapBefore * 100), b: Math.round(overlapAfter * 100) });
+    }
+    userFragments.push({ word, hue, holders: ids });
     Ledger.log(29, { n: Math.max(4, Math.round(100 / 6)) });
     // lexical drift confession
     if (Object.keys(lexicon).length > 2 && Math.random() < 0.5) {
@@ -150,6 +202,41 @@ const Sim = (() => {
       Ledger.log(34, { a: Math.round(hue), b: Math.round((hue + 40) % 360) });
     }
     return hue;
+  }
+
+  function pairwiseOverlap(ids) {
+    // average Jaccard overlap of holder vocabularies — the #36 measurement
+    let sum = 0, pairs = 0;
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const a = holderVocab.get(ids[i]) || new Set(), b = holderVocab.get(ids[j]) || new Set();
+      if (!a.size || !b.size) continue;
+      let inter = 0;
+      a.forEach(w => { if (b.has(w)) inter++; });
+      sum += inter / (a.size + b.size - inter);
+      pairs++;
+    }
+    return pairs ? sum / pairs : 0;
+  }
+
+  /* ---------- DRM semantic lure (#9) ----------
+     In this artwork's language, a word's meaning IS its hue: every whispered
+     word is mapped into the hue circle by the lexicon. A true "semantic
+     neighbor" of the whispered word is therefore another known word whose
+     hue lies nearby. Read-only over the session lexicon — nothing mutates.
+     Returns null when no neighbor exists yet (first whisper, or nothing
+     within 60°), in which case the caller returns the word itself and the
+     event becomes the legitimate #1 source-amnesia path, not a fake #9. */
+  function semanticLure(word) {
+    const hue = lexiconDrift[word] !== undefined ? lexiconDrift[word] : lexicon[word];
+    if (hue === undefined) return null;
+    let best = null, bd = 1e9;
+    Object.keys(lexicon).forEach(w => {
+      if (w === word) return;
+      const wh = lexiconDrift[w] !== undefined ? lexiconDrift[w] : lexicon[w];
+      const d = hueDist(wh, hue);
+      if (d < bd) { bd = d; best = w; }
+    });
+    return (best !== null && bd <= 60) ? best : null;
   }
 
   /* ---------- scheduled / emergent events ---------- */
@@ -165,9 +252,19 @@ const Sim = (() => {
   }
 
   function variance() {
-    const hues = nodes.map(n => n.hue);
-    const mean = hues.reduce((a, b) => a + b, 0) / hues.length;
-    return hues.reduce((a, h) => a + Math.pow(hueDist(h, mean), 2), 0) / hues.length;
+    // circular mean of hues (the old linear mean was wrong for hue space:
+    // 350° and 10° averaged to 180° instead of 0°)
+    let sx = 0, sy = 0, count = 0;
+    nodes.forEach(n => {
+      if (n.extinguished) return;
+      sx += Math.cos(n.hue * Math.PI / 180); sy += Math.sin(n.hue * Math.PI / 180);
+      count++;
+    });
+    if (!count) return 0;
+    const mean = Math.atan2(sy / count, sx / count) * 180 / Math.PI;
+    let sum = 0;
+    nodes.forEach(n => { if (!n.extinguished) sum += Math.pow(hueDist(n.hue, mean), 2); });
+    return sum / count;
   }
 
   function yawn() { // #53
@@ -251,8 +348,10 @@ const Sim = (() => {
     Ledger.log(41, { n: 2 }, null, [a[0].id, b[0].id]);
     Ledger.log(42, {});
     // Stigler (#43): attribute to most central, not origin
-    const central = nodes.reduce((best, n) => n.neighbors.length > best.neighbors.length ? n : best, nodes[1]);
-    Ledger.log(43, { a: central.id, b: a[0].id }, null, [central.id, a[0].id]);
+    // (central node must be alive — the old reduce could pick an extinguished one)
+    const alive = nodes.filter(n => !n.extinguished && !n.user);
+    const central = alive.reduce((best, n) => n.neighbors.length > best.neighbors.length ? n : best, alive[0] || nodes[1]);
+    if (central) Ledger.log(43, { a: central.id, b: a[0].id }, null, [central.id, a[0].id]);
   }
 
   function prematureDiscovery() { // #44
@@ -262,6 +361,68 @@ const Sim = (() => {
       const n = nodes[Math.floor(rnd(1, nodes.length))];
       if (n && !n.extinguished) { n.hue = (n.hue + 180) % 360; n.bright = 0.2; }
       Ledger.log(44, { a: Math.round(n ? n.hue : 0), n: Math.round(rnd(2, 4)) });
+    }
+  }
+
+  /* ---------- #16 joint-action co-representation ----------
+     A linked node represents the user's drag task as its own: it moves toward
+     the PREDICTED endpoint (current pointer position + velocity × 200ms).
+     Returns the measured prediction accuracy for the ledger. */
+  function coRepresent() {
+    if (!pointer.active || Date.now() - lastCoRep < 600) return null;
+    lastCoRep = Date.now();
+    const user = nodes[0];
+    const nb = user.neighbors.map(i => nodes[i]).filter(x => x && !x.extinguished);
+    if (!nb.length) return null;
+    const p = nb[Math.floor(rnd(0, nb.length))];
+    const tx = pointer.x + pointer.vx * 200, ty = pointer.y + pointer.vy * 200;
+    p.vx += (tx - p.x) * 0.002; p.vy += (ty - p.y) * 0.002;
+    p.preGlow = Math.max(p.preGlow, 0.4);
+    const err = Math.hypot(tx - p.x, ty - p.y);
+    return { acc: Math.max(0, 1 - err / 400), id: p.id };
+  }
+
+  /* ---------- #25 random (selection) mode: rewiring instead of contagion ----------
+     In random mode minds never adopt a hue by exposure; instead they rewire —
+     dropping edges to dissimilar minds and linking to similar strangers.
+     Clusters still homogenize, but by selection. Outwardly indistinguishable
+     from contagion mode: that is Shalizi & Thomas's point. Edge count is
+     preserved so rendering and every other mechanism are structurally unaffected. */
+  function rewire(n) {
+    const dissimilar = n.neighbors.map(i => nodes[i])
+      .filter(x => x && !x.extinguished && hueDist(x.hue, n.hue) > 90);
+    if (!dissimilar.length) return;
+    const drop = dissimilar[Math.floor(rnd(0, dissimilar.length))];
+    const idx = edges.findIndex(e => (e.a === n.id && e.b === drop.id) || (e.b === n.id && e.a === drop.id));
+    if (idx < 0) return;
+    const candidates = nodes.filter(x => x.id !== n.id && !x.extinguished &&
+      !n.neighbors.includes(x.id) && hueDist(x.hue, n.hue) < 40);
+    if (!candidates.length) return;
+    const add = candidates[Math.floor(rnd(0, candidates.length))];
+    edges.splice(idx, 1);
+    n.neighbors = n.neighbors.filter(i => i !== drop.id);
+    drop.neighbors = drop.neighbors.filter(i => i !== n.id);
+    edges.push({ a: n.id, b: add.id, strength: 0.5, weak: false });
+    n.neighbors.push(add.id); add.neighbors.push(n.id);
+  }
+
+  /* ---------- #28 cultural attraction confession ----------
+     Two clusters that have never exchanged a mote, both drifting toward the
+     same attractor hue: the same idea re-emerging independently. */
+  function checkAttractionConvergence() {
+    if (Ledger.hasFired(28)) return;
+    const attractors = [40, 160, 280];
+    for (const at of attractors) {
+      const close = nodes.filter(x => !x.user && !x.extinguished && hueDist(x.hue, at) < 12);
+      for (let i = 0; i < close.length; i++) for (let j = i + 1; j < close.length; j++) {
+        const a = close[i], b = close[j];
+        if (a.cluster === b.cluster) continue;
+        const key = Math.min(a.cluster, b.cluster) + "-" + Math.max(a.cluster, b.cluster);
+        if (!clusterExchange.has(key)) {
+          Ledger.log(28, { a: at }, null, [a.id, b.id]);
+          return;
+        }
+      }
     }
   }
 
@@ -289,24 +450,30 @@ const Sim = (() => {
           n.preGlow = Math.max(n.preGlow, 0.5); // motor resonance pre-activation (#30)
         }
       }
-      // conformity (#14): cluster hue gravity
-      if (!n.user && Math.random() < 0.01 * speed) {
-        const nb = n.neighbors.map(i => nodes[i]).filter(x => x && !x.extinguished);
-        const same = nb.filter(x => hueDist(x.hue, n.hue) < 30);
-        if (nb.length && same.length / nb.length > 0.7 && hueDist(n.hue, n.privateHue ?? n.hue) >= 0) {
-          if (hueDist(n.hue, same[0].hue) > 10 && Math.random() < 0.3) {
-            n.hue += (same[0].hue - n.hue) * 0.2;
-            if (Math.random() < 0.15) Ledger.log(14, { t: Math.round(rnd(3, 20)) + "s" }, null, [n.id, same[0].id]);
+      /* #25: contagion mechanisms are gated OFF in random mode; the selection
+         (rewiring) branch runs instead. Everything else is untouched. */
+      if (randomMode) {
+        if (!n.user && Math.random() < 0.004 * speed) rewire(n);
+      } else {
+        // conformity (#14): cluster hue gravity
+        if (!n.user && Math.random() < 0.01 * speed) {
+          const nb = n.neighbors.map(i => nodes[i]).filter(x => x && !x.extinguished);
+          const same = nb.filter(x => hueDist(x.hue, n.hue) < 30);
+          if (nb.length && same.length / nb.length > 0.7 && hueDist(n.hue, n.privateHue ?? n.hue) >= 0) {
+            if (hueDist(n.hue, same[0].hue) > 10 && Math.random() < 0.3) {
+              n.hue += (same[0].hue - n.hue) * 0.2;
+              if (Math.random() < 0.15) Ledger.log(14, { t: Math.round(rnd(3, 20)) + "s" }, null, [n.id, same[0].id]);
+            }
           }
         }
+        // cultural attraction (#28): attractor basins
+        if (!n.user && Math.random() < 0.002 * speed) {
+          const attractors = [40, 160, 280];
+          const pull = attractors.reduce((best, a) => hueDist(n.hue, a) < hueDist(n.hue, best) ? a : best, attractors[0]);
+          n.hue += (((pull - n.hue + 540) % 360 - 180) * 0.05);
+        }
       }
-      // cultural attraction (#28): attractor basins
-      if (!n.user && Math.random() < 0.002 * speed) {
-        const attractors = [40, 160, 280];
-        const pull = attractors.reduce((best, a) => hueDist(n.hue, a) < hueDist(n.hue, best) ? a : best, attractors[0]);
-        n.hue += (((pull - n.hue + 540) % 360 - 180) * 0.05);
-      }
-      // emotional contagion (#13): brightness follows neighbors
+      // emotional contagion (#13): brightness follows neighbors (mood travels in both modes)
       if (Math.random() < 0.02 * speed) {
         const nb = n.neighbors.map(i => nodes[i]).filter(x => x && !x.extinguished);
         if (nb.length) {
@@ -340,8 +507,8 @@ const Sim = (() => {
         if (Math.random() < 0.3) Ledger.log(39, { n: n.id, t: n.hesitation.toFixed(1) + "s" });
       }
       if (n.hesitation > 0) { n.hesitation -= dt; return; }
-      // spontaneous emission
-      if (!n.user && Math.random() < 0.0035 * speed * (0.5 + virulence)) emitPulse(n.id, n.hue, 1);
+      // spontaneous emission — pulse rate retuned by the bandit (#64/#73)
+      if (!n.user && Math.random() < 0.0035 * speed * (0.5 + virulence) * tuning.pulseRate) emitPulse(n.id, n.hue, 1);
       // movement
       n.x += n.vx * dt * 12 * speed; n.y += n.vy * dt * 12 * speed;
       if (n.x < 0 || n.x > W) { n.vx *= -1; n.x = Math.max(0, Math.min(W, n.x)); }
@@ -350,6 +517,9 @@ const Sim = (() => {
       n.preGlow = Math.max(0, n.preGlow - dt);
       n.bright += (0.5 - n.bright) * 0.001; // slow regression to mean
     });
+
+    // #28: check for independent convergence toward the same attractor
+    if (Math.random() < 0.02) checkAttractionConvergence();
 
     // motes
     for (let i = motes.length - 1; i >= 0; i--) {
@@ -398,9 +568,18 @@ const Sim = (() => {
     pointer.vx = x - pointer.x; pointer.vy = y - pointer.y;
     pointer.x = x; pointer.y = y; pointer.active = active;
   }
-  function setVirulence(v) { virulence = v; if (!Ledger.hasFired(24)) Ledger.log(24, {}); }
+  /* #24: the confession fires only once the user has actually moved the slider
+     meaningfully away from the default — not on the first incidental touch. */
+  function setVirulence(v) {
+    virulence = v;
+    if (!Ledger.hasFired(24) && Math.abs(v - 0.4) > 0.15) Ledger.log(24, {});
+  }
   function setRandomMode(v) { randomMode = v; }
   function setDeepTime(v) { deepTime = v; if (v) Ledger.log(51, {}); }
+  function setTuning(v) { tuning = v || { pulseRate: 1, hueShift: 0, eventRate: 1 }; }
+  function getTuning() { return tuning; }
+  function setFeedBias(b) { feedBias = b; }
+  function getFeedBias() { return feedBias; }
   function getUserNode() { return nodes[0]; }
   function getNodes() { return nodes; }
   function getEdges() { return edges; }
@@ -410,6 +589,7 @@ const Sim = (() => {
   function getStats() { return stats; }
 
   return { init, resize, tick, emitPulse, whisper, effervescence, comet, nearestNode, nodesNear,
-           setPointer, setVirulence, setRandomMode, setDeepTime, getUserNode, getNodes, getEdges,
-           getMotes, getField, getUserFragments, getStats, variance };
+           setPointer, setVirulence, setRandomMode, setDeepTime, coRepresent, semanticLure,
+           setTuning, getTuning, setFeedBias, getFeedBias,
+           getUserNode, getNodes, getEdges, getMotes, getField, getUserFragments, getStats, variance };
 })();

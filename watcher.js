@@ -23,6 +23,20 @@ const Watcher = (() => {
   let linkPred = { predicted: new Set(), hits: 0, total: 0 }; // (#81)
   let engagementRate = [];
 
+  /* #75 variable-ratio reinforcement: rare events + the interaction rate
+     in the 60s before vs after each one — the schedule's actual effect. */
+  let rareEvents = [];
+  let vrLogged = false;
+
+  /* #64/#73: the bandit's chosen arm now actually retunes the artwork.
+     These values are written into Sim via setTuning(); the defaults in Sim
+     equal today's behaviour, so nothing changes until the bandit converges. */
+  const ARM_EFFECTS = {
+    calm:     { pulseRate: 0.7,  hueShift: -18, eventRate: 0.7 },
+    vivid:    { pulseRate: 1.0,  hueShift: 22,  eventRate: 1.0 },
+    eventful: { pulseRate: 1.25, hueShift: 0,   eventRate: 1.7 }
+  };
+
   const STATES = ["move", "dwell", "click", "whisper", "idle"];
 
   /* ---- event ingestion ---- */
@@ -42,7 +56,9 @@ const Watcher = (() => {
     if (type === "click" && x !== undefined) {
       const quad = (x > innerWidth / 2 ? 1 : 0) + (y > innerHeight / 2 ? 2 : 0);
       const feats = featureVector();
-      const pred = argmax(logistic.w);
+      /* FIX: the prediction now actually uses the features (dot product),
+         instead of argmax of the weights — a real one-vs-all linear model. */
+      const pred = argmax(feats.map((f, i) => f * logistic.w[i]));
       logistic.total++;
       if (pred === quad) logistic.correct++;
       const err = (quad === pred ? 0 : 1);
@@ -52,6 +68,22 @@ const Watcher = (() => {
     if (type === "move" && x !== undefined) {
       trace.pointerPath.push({ x, y, t: now });
       if (trace.pointerPath.length > 500) trace.pointerPath.shift();
+    }
+    // #62 sequence models: evaluate the Markov model's real accuracy and
+    // confess its current next-state prediction once enough stream exists
+    if (trace.events.length === 60 && !Ledger.hasFired(62)) {
+      let correct = 0, total = 0;
+      for (let i = trace.events.length - 30; i < trace.events.length; i++) {
+        const prev = trace.events[i - 1] && trace.events[i - 1].type;
+        const actual = trace.events[i].type;
+        const row = markov[prev];
+        if (!row) continue;
+        const pred = Object.entries(row).sort((a, b) => b[1] - a[1])[0][0];
+        total++; if (pred === actual) correct++;
+      }
+      const lastRow = markov[trace.events[trace.events.length - 1].type];
+      const nextPred = lastRow ? Object.entries(lastRow).sort((a, b) => b[1] - a[1])[0][0] : "move";
+      if (total) Ledger.log(62, { w: nextPred, n: Math.round(100 * correct / total) });
     }
     updateAffect();
     updateBehaviorVector();
@@ -124,7 +156,7 @@ const Watcher = (() => {
   }
   function hueDist(a, b) { let d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; }
 
-  /* ---- bandit (#64, #73): retunes the artwork ---- */
+  /* ---- bandit (#64, #73): retunes the artwork — for real now ---- */
   function banditStep() {
     // reward = engagement (interactions per minute since last step)
     const mins = (Date.now() - (bandit.lastStep || trace.sessionStart)) / 60000;
@@ -142,6 +174,9 @@ const Watcher = (() => {
     });
     bandit.chosen = best;
     bandit.lastStep = Date.now();
+    /* FIX: the chosen arm is now APPLIED — pulse rate, field warmth and
+       event rate are genuinely retuned. The confession is now true. */
+    Sim.setTuning(ARM_EFFECTS[bandit.arms[best]] || { pulseRate: 1, hueShift: 0, eventRate: 1 });
     if (trace.events.length > 300) {
       Ledger.log(64, { w: bandit.arms[best] });
       Ledger.log(73, { t: I18N.fmtTime(Date.now() - trace.sessionStart) });
@@ -183,13 +218,24 @@ const Watcher = (() => {
     const last = words[words.length - 1] || "";
     const cands = ngrams[last] || ngrams[""] || {};
     const sorted = Object.entries(cands).sort((a, b) => b[1] - a[1]).slice(0, 3).map(e => e[0]);
-    trace.suggestions.shown += sorted.length;
+    /* FIX: only count suggestions as "shown" when something was actually
+       rendered — empty suggestion boxes no longer dilute the #70 metric. */
+    if (sorted.length) trace.suggestions.shown += sorted.length;
     return sorted;
   }
-  function acceptSuggestion() {
+  function acceptSuggestion(word) {
     trace.suggestions.accepted++;
     const rate = Math.round(100 * trace.suggestions.accepted / Math.max(1, trace.suggestions.shown));
     if (trace.suggestions.accepted === 3) Ledger.log(70, { n: rate });
+    /* #74 feedback loops: the accepted word was derived from your OWN earlier
+       whispers (n-grams train only on them) and now shapes what you whisper
+       next — the loop, measured. */
+    if (word && trace.whispers.length > 1 && !Ledger.hasFired(74)) {
+      const w = String(word).toLowerCase();
+      const fromEarlier = trace.whispers.slice(0, -1)
+        .some(prev => prev.toLowerCase().split(/\s+/).includes(w));
+      if (fromEarlier) Ledger.log(74, {});
+    }
   }
 
   /* ---- churn prediction (#68) ---- */
@@ -202,16 +248,18 @@ const Watcher = (() => {
     }
   }
 
-  /* ---- feed-valence A/B experiment (#58, #85) ---- */
+  /* ---- feed-valence A/B experiment (#58, #85) — now with a real treatment ---- */
   function startFeedBias() {
     ab.feedBias = Math.random() < 0.5 ? "warmth" : "cold";
     ab.feedBiasStart = Date.now();
     ab.emissionsDuringBias = { pos: 0, neg: 0 };
+    Sim.setFeedBias(ab.feedBias);   // the treatment: mutation drift + field warmth
     setTimeout(() => {
       const shift = ab.emissionsDuringBias.pos - ab.emissionsDuringBias.neg;
       Ledger.log(58, { w: ab.feedBias === "warmth" ? "warmth" : "coldness", t: "4 min", n: Math.abs(shift) });
       Ledger.log(85, {});
       ab.feedBias = null;
+      Sim.setFeedBias(null);
     }, 240000);
   }
   function onUserConverted(hue) {
@@ -221,9 +269,10 @@ const Watcher = (() => {
     }
   }
 
-  /* ---- tone framing A/B (#77) ---- */
+  /* ---- tone framing A/B (#77) — now actually applied ---- */
   function chooseTone() {
     ab.tone = behavior.vec[3] > 0.5 ? "analytical" : "narrative";
+    I18N.setTone(ab.tone);   // the ledger's copy now really is framed for you
     Ledger.log(77, { w: ab.tone });
     return ab.tone;
   }
@@ -262,15 +311,21 @@ const Watcher = (() => {
   /* ---- defaults (#79) ---- */
   function defaultAccepted() {
     trace.defaultsTotal++;
-    if (trace.defaultsTotal === 3) Ledger.log(79, { n: Math.round(100 * trace.defaultsAccepted / trace.defaultsTotal) });
+    if (trace.defaultsTotal === 2) Ledger.log(79, { n: Math.round(100 * trace.defaultsAccepted / trace.defaultsTotal) });
   }
 
-  /* ---- streak (#76) ---- */
+  /* ---- streak (#76) — now with a visible streak ---- */
   function streakStep() {
     const mins = (Date.now() - trace.sessionStart) / 60000;
     if (mins > 10 && !streak.active) {
       streak.active = true; streak.count = Math.floor(mins);
       Ledger.log(76, { t: I18N.fmtTime(Date.now() - trace.sessionStart) });
+    }
+    // the resonance streak, rendered — it existed to make you fear losing it
+    const el = document.getElementById("streak");
+    if (el) {
+      el.hidden = !streak.active;
+      if (streak.active) el.textContent = "◈ " + streak.count + " " + I18N.t("streak.unit");
     }
   }
 
@@ -334,6 +389,33 @@ const Watcher = (() => {
     if (thinned > 4 && Math.random() < 0.02) Ledger.log(57, { n: Math.round(rnd(8, 25)) });
   }
 
+  /* ---- #72 receptive windows: comet timing based on learned activity ---- */
+  function receptivity() {
+    // normalized interaction rate over the last 60s — the learned window
+    const now = Date.now();
+    const recent = trace.events.filter(e => e.t > now - 60000).length;
+    return Math.min(1, 0.15 + recent / 40);
+  }
+
+  /* ---- #75 variable-ratio reinforcement: measure the schedule's effect ---- */
+  function rareEvent() { rareEvents.push(Date.now()); }
+  function checkVariableRatio() {
+    if (vrLogged || rareEvents.length < 2) return;
+    const now = Date.now();
+    let reinforced = 0, done = 0;
+    rareEvents.forEach(ts => {
+      if (now - ts < 60000) return; // after-window not yet complete
+      done++;
+      const before = trace.events.filter(e => e.t > ts - 60000 && e.t <= ts).length;
+      const after = trace.events.filter(e => e.t > ts && e.t <= ts + 60000).length;
+      if (after > before) reinforced++;
+    });
+    if (done >= 2 && reinforced >= 2) {
+      vrLogged = true;
+      Ledger.log(75, {});
+    }
+  }
+
   /* ---- periodic driver ---- */
   function step() {
     churnStep();
@@ -341,6 +423,7 @@ const Watcher = (() => {
     gnnStep();
     bubbleStep();
     linkPredictionStep();
+    checkVariableRatio();
     if (Math.random() < 0.05) homophilyStep();
     if (!ab.feedBias && Math.random() < 0.02) startFeedBias();
     if (!ab.tone && trace.events.length > 400) chooseTone();
@@ -375,5 +458,6 @@ const Watcher = (() => {
 
   return { track, step, banditStep, suggest, acceptSuggestion, addDwell, addPause, addClick,
            addWhisper, onUserConverted, spotlightFollow, defaultAccepted, crossSession,
+           receptivity, rareEvent,
            getAffect: () => affect, getTrace: () => trace, getBandit: () => bandit };
 })();
